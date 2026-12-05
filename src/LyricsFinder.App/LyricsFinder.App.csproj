@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>LyricsFinder</AssemblyName>
+    <RootNamespace>LyricsFinder.App</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>歌詞搜尋器 LyricsFinder</Product>
+    <Description>Windows 歌詞搜尋與本機音樂配對工具</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LyricsFinder.Core\LyricsFinder.Core.csproj" />
+  </ItemGroup>
+
+</Project>
