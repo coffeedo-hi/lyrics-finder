@@ -1,10 +1,13 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
 using LyricsFinder.Core.Models;
 using LyricsFinder.Core.Services;
 using Microsoft.Win32;
@@ -17,15 +20,26 @@ public partial class MainWindow : Window
     private readonly ChineseConverterService _chineseConverter;
     private readonly LyricsAggregatorService _lyricsService;
     private readonly LocalAudioScannerService _scannerService;
+    private readonly LocalMp3SearchService _localMp3Service;
+    private readonly OnlineMp3SearchService _onlineMp3Service;
     private readonly AppDataStore _dataStore;
 
     private readonly ObservableCollection<LyricsResult> _onlineResults = new();
     private readonly ObservableCollection<LocalAudioTrack> _localTracks = new();
     private readonly ObservableCollection<FavoriteLyricsItem> _favorites = new();
     private readonly ObservableCollection<SearchHistoryItem> _history = new();
+    private readonly ObservableCollection<Mp3TrackItem> _mp3Results = new();
+    private IReadOnlyList<Mp3TrackItem> _allScannedLocalMp3s = Array.Empty<Mp3TrackItem>();
+
+    private readonly MediaPlayer _mediaPlayer = new();
+    private readonly DispatcherTimer _playerTimer;
+    private bool _isPlayingAudio;
+    private bool _isDraggingSeekSlider;
 
     private CancellationTokenSource? _searchCts;
     private CancellationTokenSource? _localMatchCts;
+    private CancellationTokenSource? _mp3ScanCts;
+    private CancellationTokenSource? _mp3OnlineCts;
     private double _lyricsFontSize = 14.0;
 
     public MainWindow()
@@ -34,25 +48,44 @@ public partial class MainWindow : Window
 
         _httpClient = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(15)
+            Timeout = TimeSpan.FromSeconds(30)
         };
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("LyricsFinder/1.0 (+https://github.com/coffeedo-hi/lyrics-finder)");
 
         _chineseConverter = new ChineseConverterService();
         _lyricsService = LyricsAggregatorService.CreateDefault(_httpClient, _chineseConverter);
         _scannerService = new LocalAudioScannerService();
+        _localMp3Service = new LocalMp3SearchService();
+        _onlineMp3Service = new OnlineMp3SearchService(_httpClient);
         _dataStore = new AppDataStore();
 
         SearchResultsListView.ItemsSource = _onlineResults;
         LocalTracksDataGrid.ItemsSource = _localTracks;
         FavoritesListView.ItemsSource = _favorites;
         HistoryListView.ItemsSource = _history;
+        Mp3ResultsDataGrid.ItemsSource = _mp3Results;
+
+        _mediaPlayer.Volume = PlayerVolumeSlider.Value;
+        _mediaPlayer.MediaOpened += MediaPlayer_MediaOpened;
+        _mediaPlayer.MediaEnded += MediaPlayer_MediaEnded;
+        _mediaPlayer.MediaFailed += MediaPlayer_MediaFailed;
+
+        _playerTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(250)
+        };
+        _playerTimer.Tick += PlayerTimer_Tick;
 
         RefreshFavoritesAndHistory();
         Closed += (_, _) =>
         {
             _searchCts?.Cancel();
             _localMatchCts?.Cancel();
+            _mp3ScanCts?.Cancel();
+            _mp3OnlineCts?.Cancel();
+            _playerTimer.Stop();
+            _mediaPlayer.Stop();
+            _mediaPlayer.Close();
             _httpClient.Dispose();
         };
     }
@@ -786,4 +819,463 @@ public partial class MainWindow : Window
             MessageBox.Show(this, $"另存檔案失敗：{ex.Message}", "錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
+
+    #region Tab 4 - MP3 Search & Player
+
+    private void Mp3ModeRadio_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        var isOnline = Mp3OnlineModeRadio.IsChecked == true;
+        Mp3LocalSearchPanel.Visibility = isOnline ? Visibility.Collapsed : Visibility.Visible;
+        Mp3OnlineSearchPanel.Visibility = isOnline ? Visibility.Visible : Visibility.Collapsed;
+
+        _mp3Results.Clear();
+        if (!isOnline && _allScannedLocalMp3s.Count > 0)
+        {
+            ApplyLocalMp3Filter();
+        }
+        else
+        {
+            Mp3ResultsHeader.Text = "MP3 清單（雙擊項目可直接試聽）";
+            UpdateMp3ActionButtons();
+        }
+    }
+
+    private async void Mp3BrowseFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "選擇要搜尋 MP3 的資料夾或磁碟"
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        Mp3FolderTextBox.Text = dialog.FolderName;
+        await ScanLocalMp3FolderAsync(dialog.FolderName);
+    }
+
+    private async Task ScanLocalMp3FolderAsync(string folderPath)
+    {
+        _mp3ScanCts?.Cancel();
+        _mp3ScanCts = new CancellationTokenSource();
+        var ct = _mp3ScanCts.Token;
+
+        Mp3BrowseFolderButton.IsEnabled = false;
+        Mp3CancelScanButton.IsEnabled = true;
+        SetStatus($"正在掃描資料夾內的 MP3：{folderPath}", isBusy: true);
+
+        var progress = new Progress<int>(count =>
+        {
+            SetStatus($"正在掃描本機 MP3... 已找到 {count} 個檔案", isBusy: true);
+        });
+
+        try
+        {
+            _allScannedLocalMp3s = await _localMp3Service.ScanMp3FolderAsync(
+                folderPath,
+                includeSubdirectories: true,
+                progress: progress,
+                cancellationToken: ct);
+
+            ApplyLocalMp3Filter();
+            SetStatus($"本機 MP3 掃描完成，共找到 {_allScannedLocalMp3s.Count} 個檔案。");
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("已停止掃描本機 MP3。");
+        }
+        catch (Exception ex)
+        {
+            SetStatus("掃描本機 MP3 發生錯誤。");
+            MessageBox.Show(this, $"掃描失敗：{ex.Message}", "錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            Mp3BrowseFolderButton.IsEnabled = true;
+            Mp3CancelScanButton.IsEnabled = false;
+            BusyProgressBar.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void Mp3CancelScanButton_Click(object sender, RoutedEventArgs e)
+    {
+        _mp3ScanCts?.Cancel();
+        SetStatus("正在停止掃描...");
+    }
+
+    private void Mp3LocalFilterTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (!IsLoaded || Mp3LocalModeRadio.IsChecked != true)
+        {
+            return;
+        }
+
+        ApplyLocalMp3Filter();
+    }
+
+    private void Mp3ClearLocalFilterButton_Click(object sender, RoutedEventArgs e)
+    {
+        Mp3LocalFilterTextBox.Clear();
+    }
+
+    private void ApplyLocalMp3Filter()
+    {
+        var filtered = LocalMp3SearchService.Filter(_allScannedLocalMp3s, Mp3LocalFilterTextBox.Text);
+        _mp3Results.Clear();
+        foreach (var item in filtered)
+        {
+            _mp3Results.Add(item);
+        }
+
+        Mp3ResultsHeader.Text = $"本機 MP3 清單（顯示 {_mp3Results.Count} / 共 {_allScannedLocalMp3s.Count} 首，雙擊可試聽）";
+        UpdateMp3ActionButtons();
+    }
+
+    private async void Mp3OnlineQueryTextBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            await ExecuteOnlineMp3SearchAsync();
+        }
+    }
+
+    private async void Mp3OnlineSearchButton_Click(object sender, RoutedEventArgs e)
+    {
+        await ExecuteOnlineMp3SearchAsync();
+    }
+
+    private async Task ExecuteOnlineMp3SearchAsync()
+    {
+        var keyword = Mp3OnlineQueryTextBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(keyword))
+        {
+            MessageBox.Show(this, "請輸入要搜尋的歌名或歌手。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var includeItunes = Mp3SourceItunesCheck.IsChecked == true;
+        var includeArchive = Mp3SourceArchiveCheck.IsChecked == true;
+        if (!includeItunes && !includeArchive)
+        {
+            MessageBox.Show(this, "請至少勾選一個線上音源來源。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        _mp3OnlineCts?.Cancel();
+        _mp3OnlineCts = new CancellationTokenSource();
+        var ct = _mp3OnlineCts.Token;
+
+        Mp3OnlineSearchButton.IsEnabled = false;
+        _mp3Results.Clear();
+        UpdateMp3ActionButtons();
+        SetStatus($"正在搜尋線上音源「{keyword}」...", isBusy: true);
+
+        try
+        {
+            var results = await _onlineMp3Service.SearchAsync(keyword, includeItunes, includeArchive, ct);
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            foreach (var item in results)
+            {
+                _mp3Results.Add(item);
+            }
+
+            Mp3ResultsHeader.Text = $"線上音源結果（共 {_mp3Results.Count} 筆，雙擊可直接試聽）";
+            SetStatus(_mp3Results.Count > 0
+                ? $"找到 {_mp3Results.Count} 筆線上試聽／免費 MP3 結果。"
+                : "找不到符合的線上音源，請嘗試其他關鍵字。");
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("已取消搜尋。");
+        }
+        catch (Exception ex)
+        {
+            SetStatus("線上音源搜尋發生錯誤。");
+            MessageBox.Show(this, $"搜尋失敗：{ex.Message}", "錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            Mp3OnlineSearchButton.IsEnabled = true;
+            BusyProgressBar.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void Mp3ResultsDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateMp3ActionButtons();
+    }
+
+    private void UpdateMp3ActionButtons()
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is Mp3TrackItem selected)
+        {
+            Mp3PlaySelectedButton.IsEnabled = selected.CanPlay;
+            Mp3OpenFolderButton.IsEnabled = selected.IsLocal && File.Exists(selected.FilePath);
+            Mp3DownloadButton.IsEnabled = selected.CanDownload;
+            Mp3FindLyricsButton.IsEnabled = !string.IsNullOrWhiteSpace(selected.Title) || !string.IsNullOrWhiteSpace(selected.Artist);
+        }
+        else
+        {
+            Mp3PlaySelectedButton.IsEnabled = false;
+            Mp3OpenFolderButton.IsEnabled = false;
+            Mp3DownloadButton.IsEnabled = false;
+            Mp3FindLyricsButton.IsEnabled = false;
+        }
+    }
+
+    private void Mp3ResultsDataGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is Mp3TrackItem selected && selected.CanPlay)
+        {
+            PlayMp3Track(selected);
+        }
+    }
+
+    private void Mp3PlaySelectedButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is Mp3TrackItem selected && selected.CanPlay)
+        {
+            PlayMp3Track(selected);
+        }
+    }
+
+    private void Mp3OpenFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is not Mp3TrackItem selected || !selected.IsLocal)
+        {
+            return;
+        }
+
+        if (!File.Exists(selected.FilePath))
+        {
+            MessageBox.Show(this, "找不到該 MP3 檔案，可能已被移動或刪除。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = "explorer.exe",
+            Arguments = $"/select,\"{selected.FilePath}\"",
+            UseShellExecute = true
+        });
+    }
+
+    private async void Mp3DownloadButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is not Mp3TrackItem selected || !selected.CanDownload)
+        {
+            return;
+        }
+
+        var suggestedName = !string.IsNullOrWhiteSpace(selected.FileName)
+            ? LyricsTextHelper.SanitizeFileName(Path.GetFileNameWithoutExtension(selected.FileName)) + ".mp3"
+            : LyricsTextHelper.SanitizeFileName(selected.DisplayName) + ".mp3";
+
+        var dialog = new SaveFileDialog
+        {
+            Title = "下載免費 MP3 檔案",
+            Filter = "MP3 音檔 (*.mp3)|*.mp3|所有檔案 (*.*)|*.*",
+            DefaultExt = ".mp3",
+            FileName = suggestedName
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        Mp3DownloadButton.IsEnabled = false;
+        SetStatus($"正在下載：{selected.Title} (0%)", isBusy: true);
+
+        var progress = new Progress<double>(pct =>
+        {
+            SetStatus($"正在下載：{selected.Title} ({pct:0}%)", isBusy: true);
+        });
+
+        try
+        {
+            await _onlineMp3Service.DownloadMp3Async(selected.DownloadUrl, dialog.FileName, progress);
+            SetStatus($"下載完成：{dialog.FileName}");
+            MessageBox.Show(this, $"已成功下載 MP3：\n{dialog.FileName}", "下載完成", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            SetStatus("下載 MP3 失敗。");
+            MessageBox.Show(this, $"下載失敗：{ex.Message}", "錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            BusyProgressBar.Visibility = Visibility.Collapsed;
+            UpdateMp3ActionButtons();
+        }
+    }
+
+    private async void Mp3FindLyricsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (Mp3ResultsDataGrid.SelectedItem is not Mp3TrackItem selected)
+        {
+            return;
+        }
+
+        MainTabControl.SelectedIndex = 0;
+        MetadataModeRadio.IsChecked = true;
+        TitleTextBox.Text = selected.Title;
+        ArtistTextBox.Text = selected.Artist;
+        AlbumTextBox.Text = selected.Album;
+
+        await ExecuteOnlineSearchAsync();
+    }
+
+    private void PlayMp3Track(Mp3TrackItem track)
+    {
+        try
+        {
+            _playerTimer.Stop();
+            _mediaPlayer.Stop();
+
+            var uri = track.IsLocal
+                ? new Uri(track.FilePath, UriKind.Absolute)
+                : new Uri(track.StreamUrl, UriKind.Absolute);
+
+            _mediaPlayer.Open(uri);
+            _mediaPlayer.Volume = PlayerVolumeSlider.Value;
+            _mediaPlayer.Play();
+
+            _isPlayingAudio = true;
+            PlayerNowPlayingText.Text = $"正在播放：{track.DisplayName}（{track.SourceDisplay}）";
+            PlayerPlayPauseButton.Content = "暫停";
+            PlayerPlayPauseButton.IsEnabled = true;
+            PlayerStopButton.IsEnabled = true;
+            PlayerProgressSlider.Value = 0;
+            PlayerTimeText.Text = "00:00 / --:--";
+            _playerTimer.Start();
+            SetStatus($"開始播放：{track.DisplayName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"無法播放音檔：{ex.Message}", "播放錯誤", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void MediaPlayer_MediaOpened(object? sender, EventArgs e)
+    {
+        if (_mediaPlayer.NaturalDuration.HasTimeSpan)
+        {
+            var total = _mediaPlayer.NaturalDuration.TimeSpan;
+            PlayerProgressSlider.Maximum = Math.Max(1, total.TotalSeconds);
+            PlayerProgressSlider.IsEnabled = true;
+            PlayerTimeText.Text = $"00:00 / {FormatTimeSpan(total)}";
+        }
+    }
+
+    private void MediaPlayer_MediaEnded(object? sender, EventArgs e)
+    {
+        _playerTimer.Stop();
+        _mediaPlayer.Stop();
+        _isPlayingAudio = false;
+        PlayerPlayPauseButton.Content = "播放";
+        PlayerProgressSlider.Value = 0;
+        SetStatus("播放完畢。");
+    }
+
+    private void MediaPlayer_MediaFailed(object? sender, ExceptionEventArgs e)
+    {
+        _playerTimer.Stop();
+        _isPlayingAudio = false;
+        PlayerPlayPauseButton.Content = "播放";
+        SetStatus("音檔載入或播放失敗。");
+        MessageBox.Show(this, $"無法播放此音源：{e.ErrorException?.Message ?? "未知錯誤"}", "播放錯誤", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private void PlayerTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_isDraggingSeekSlider || !_mediaPlayer.NaturalDuration.HasTimeSpan)
+        {
+            return;
+        }
+
+        var current = _mediaPlayer.Position;
+        var total = _mediaPlayer.NaturalDuration.TimeSpan;
+        PlayerProgressSlider.Value = Math.Min(PlayerProgressSlider.Maximum, current.TotalSeconds);
+        PlayerTimeText.Text = $"{FormatTimeSpan(current)} / {FormatTimeSpan(total)}";
+    }
+
+    private void PlayerPlayPauseButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isPlayingAudio)
+        {
+            _mediaPlayer.Pause();
+            _playerTimer.Stop();
+            _isPlayingAudio = false;
+            PlayerPlayPauseButton.Content = "播放";
+        }
+        else
+        {
+            _mediaPlayer.Play();
+            _playerTimer.Start();
+            _isPlayingAudio = true;
+            PlayerPlayPauseButton.Content = "暫停";
+        }
+    }
+
+    private void PlayerStopButton_Click(object sender, RoutedEventArgs e)
+    {
+        _playerTimer.Stop();
+        _mediaPlayer.Stop();
+        _isPlayingAudio = false;
+        PlayerPlayPauseButton.Content = "播放";
+        PlayerProgressSlider.Value = 0;
+        if (_mediaPlayer.NaturalDuration.HasTimeSpan)
+        {
+            PlayerTimeText.Text = $"00:00 / {FormatTimeSpan(_mediaPlayer.NaturalDuration.TimeSpan)}";
+        }
+        else
+        {
+            PlayerTimeText.Text = "00:00 / 00:00";
+        }
+    }
+
+    private void PlayerProgressSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _isDraggingSeekSlider = true;
+    }
+
+    private void PlayerProgressSlider_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_mediaPlayer.NaturalDuration.HasTimeSpan)
+        {
+            _mediaPlayer.Position = TimeSpan.FromSeconds(PlayerProgressSlider.Value);
+        }
+
+        _isDraggingSeekSlider = false;
+    }
+
+    private void PlayerVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        _mediaPlayer.Volume = PlayerVolumeSlider.Value;
+    }
+
+    private static string FormatTimeSpan(TimeSpan ts) =>
+        ts.TotalHours >= 1
+            ? $"{(int)ts.TotalHours}:{ts.Minutes:D2}:{ts.Seconds:D2}"
+            : $"{ts.Minutes:D2}:{ts.Seconds:D2}";
+
+    #endregion
 }
