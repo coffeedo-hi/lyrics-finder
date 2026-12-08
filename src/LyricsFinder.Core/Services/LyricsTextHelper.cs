@@ -64,8 +64,18 @@ public static partial class LyricsTextHelper
         return string.Join(Environment.NewLine, outputLines);
     }
 
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    private const int MaxFileNameLength = 180;
+
     /// <summary>
-    /// Replaces characters that are invalid in Windows filenames with underscores.
+    /// Replaces characters that are invalid in Windows filenames, guards against reserved device names,
+    /// and enforces a safe maximum filename length.
     /// </summary>
     public static string SanitizeFileName(string? fileName)
     {
@@ -80,6 +90,22 @@ public static partial class LyricsTextHelper
 
         var chars = fileName.Trim().Select(c => invalidChars.Contains(c) ? '_' : c).ToArray();
         var result = new string(chars).Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(result))
+        {
+            return "lyrics";
+        }
+
+        if (result.Length > MaxFileNameLength)
+        {
+            result = result[..MaxFileNameLength].Trim().TrimEnd('.');
+        }
+
+        var stem = Path.GetFileNameWithoutExtension(result);
+        if (WindowsReservedNames.Contains(result) || WindowsReservedNames.Contains(stem))
+        {
+            result = "_" + result;
+        }
+
         return string.IsNullOrWhiteSpace(result) ? "lyrics" : result;
     }
 

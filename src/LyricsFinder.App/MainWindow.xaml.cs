@@ -34,7 +34,8 @@ public partial class MainWindow : Window
 
         _httpClient = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(15)
+            Timeout = TimeSpan.FromSeconds(15),
+            MaxResponseContentBufferSize = 5 * 1024 * 1024
         };
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("LyricsFinder/1.0 (+https://github.com/coffeedo-hi/lyrics-finder)");
 
@@ -467,12 +468,38 @@ public partial class MainWindow : Window
             return;
         }
 
+        var existingCount = readyTracks.Count(t => File.Exists(Path.ChangeExtension(t.FilePath, ".txt")));
+        var overwriteExisting = true;
+        if (existingCount > 0)
+        {
+            var choice = MessageBox.Show(
+                this,
+                $"偵測到 {existingCount} 個同名 .txt 檔案已存在。\n\n按「是(Y)」覆寫所有既有檔案\n按「否(N)」僅匯出新檔案並略過已存在檔案\n按「取消」中止匯出",
+                "確認覆寫既有檔案",
+                MessageBoxButton.YesNoCancel,
+                MessageBoxImage.Question);
+
+            if (choice == MessageBoxResult.Cancel)
+            {
+                return;
+            }
+
+            overwriteExisting = choice == MessageBoxResult.Yes;
+        }
+
         var exported = 0;
+        var skipped = 0;
         foreach (var track in readyTracks)
         {
             try
             {
                 var txtPath = Path.ChangeExtension(track.FilePath, ".txt");
+                if (!overwriteExisting && File.Exists(txtPath))
+                {
+                    skipped++;
+                    continue;
+                }
+
                 var content = FormatLyricsForDisplay(track.MatchedLyrics!.PlainLyrics);
                 File.WriteAllText(txtPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
                 track.Status = TrackMatchStatus.Exported;
@@ -486,8 +513,11 @@ public partial class MainWindow : Window
             }
         }
 
-        SetStatus($"批次匯出完成：已儲存 {exported} 個同名 .txt 檔案。");
-        MessageBox.Show(this, $"已成功在原音檔旁匯出 {exported} 個同名 .txt 歌詞檔。", "匯出完成", MessageBoxButton.OK, MessageBoxImage.Information);
+        var summary = skipped > 0
+            ? $"批次匯出完成：已儲存 {exported} 個同名 .txt，略過 {skipped} 個既有檔案。"
+            : $"批次匯出完成：已儲存 {exported} 個同名 .txt 檔案。";
+        SetStatus(summary);
+        MessageBox.Show(this, summary, "匯出完成", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void LocalTracksDataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -554,6 +584,21 @@ public partial class MainWindow : Window
         try
         {
             var txtPath = Path.ChangeExtension(track.FilePath, ".txt");
+            if (File.Exists(txtPath))
+            {
+                var confirm = MessageBox.Show(
+                    this,
+                    $"檔案已存在：\n{txtPath}\n\n確定要覆寫嗎？",
+                    "確認覆寫",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+
+                if (confirm != MessageBoxResult.Yes)
+                {
+                    return;
+                }
+            }
+
             File.WriteAllText(txtPath, LocalLyricsTextBox.Text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
             track.Status = TrackMatchStatus.Exported;
             track.StatusMessage = "已匯出 .txt";

@@ -20,8 +20,14 @@ public sealed partial class LocalAudioScannerService
             return Array.Empty<LocalAudioTrack>();
         }
 
-        var option = includeSubdirectories ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
-        var files = Directory.EnumerateFiles(folderPath, "*.*", option)
+        var enumOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = includeSubdirectories,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+
+        var files = Directory.EnumerateFiles(folderPath, "*.*", enumOptions)
             .Where(f => SupportedExtensions.Contains(Path.GetExtension(f)))
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
             .ToList();

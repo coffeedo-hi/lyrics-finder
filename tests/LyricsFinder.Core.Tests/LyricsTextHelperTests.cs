@@ -42,4 +42,23 @@ public sealed class LyricsTextHelperTests
         var name = LyricsTextHelper.BuildDefaultExportFileName("晴天", "周杰倫");
         Assert.Equal("周杰倫 - 晴天.txt", name);
     }
+
+    [Theory]
+    [InlineData("CON", "_CON")]
+    [InlineData("nul", "_nul")]
+    [InlineData("COM1.txt", "_COM1.txt")]
+    [InlineData("LPT9", "_LPT9")]
+    public void SanitizeFileName_PrefixesWindowsReservedDeviceNames(string input, string expected)
+    {
+        Assert.Equal(expected, LyricsTextHelper.SanitizeFileName(input));
+    }
+
+    [Fact]
+    public void SanitizeFileName_TruncatesOverlyLongNames()
+    {
+        var longName = new string('A', 260);
+        var sanitized = LyricsTextHelper.SanitizeFileName(longName);
+
+        Assert.Equal(180, sanitized.Length);
+    }
 }

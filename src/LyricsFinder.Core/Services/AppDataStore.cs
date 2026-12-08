@@ -217,7 +217,9 @@ public sealed class AppDataStore
         }
 
         var json = JsonSerializer.Serialize(_data, JsonOptions);
-        File.WriteAllText(_filePath, json);
+        var tempPath = _filePath + ".tmp";
+        File.WriteAllText(tempPath, json);
+        File.Move(tempPath, _filePath, overwrite: true);
     }
 
     private sealed class StoredData
